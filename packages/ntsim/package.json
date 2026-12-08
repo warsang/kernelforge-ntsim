@@ -1,6 +1,7 @@
 {
   "name": "@kernelforge/ntsim",
   "version": "0.1.11",
+  "homepage": "https://cyber.merovea.tech",
   "private": false,
   "type": "module",
   "main": "./src/index.mjs",

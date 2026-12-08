@@ -1,6 +1,7 @@
 {
   "name": "@kernelforge/linux-sim",
   "version": "0.1.0",
+  "homepage": "https://cyber.merovea.tech",
   "private": false,
   "type": "module",
   "exports": {
