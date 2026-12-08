@@ -38,6 +38,7 @@ export function parsePe(bytes) {
   if (machine !== 0x8664) throw new PeError(`unsupported machine 0x${machine.toString(16)} (need x64)`);
 
   const numSections = u16(bytes, coff + 2);
+  const characteristics = u16(bytes, coff + 18);
   const optHeaderOff = coff + 20;
   const magic = u16(bytes, optHeaderOff);
   if (magic !== 0x20b) throw new PeError("not PE32+ (64-bit)");
@@ -72,7 +73,7 @@ export function parsePe(bytes) {
     });
   }
 
-  return { entryRva, imageBase, sizeOfImage, sizeOfHeaders, sections, dirs, machine, subsystem };
+  return { entryRva, imageBase, sizeOfImage, sizeOfHeaders, sections, dirs, machine, subsystem, characteristics };
 }
 
 export function rvaToOffset(pe, rva) {

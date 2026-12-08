@@ -17,6 +17,8 @@ export class PeBuilder {
   constructor() {
     this.sections = []; // {name, data, chars}
     this.imports = [];  // {dll:"ntoskrnl.exe", funcs:["DbgPrint",...]}
+    this.exports = [];  // {name?, ordinal?, forwarder?, section?, offset?}
+    this.dllName = null;
     this.imageBase = 0x140000000n;
     /** optional {rva, size} written to data directory 3 (.pdata) */
     this.exceptionDir = null;
@@ -29,6 +31,16 @@ export class PeBuilder {
 
   addImports(imports) {
     this.imports.push(...imports);
+    return this;
+  }
+
+  setDll(name = "sample.dll") {
+    this.dllName = name;
+    return this;
+  }
+
+  addExports(entries) {
+    this.exports.push(...entries);
     return this;
   }
 
@@ -110,9 +122,111 @@ export class PeBuilder {
     return { bytes: buf, idtSize };
   }
 
+  _exportPlan() {
+    const base = 1;
+    const claimed = new Set();
+    for (const entry of this.exports) {
+      if (entry.ordinal !== undefined) claimed.add(entry.ordinal - base);
+    }
+    let cursor = 0;
+    const entries = this.exports.map((entry) => {
+      let index;
+      if (entry.ordinal !== undefined) {
+        index = entry.ordinal - base;
+        if (index < 0) throw new Error(`export ordinal ${entry.ordinal} is below the base ${base}`);
+      } else {
+        while (claimed.has(cursor)) cursor++;
+        index = cursor;
+        claimed.add(index);
+        cursor++;
+      }
+      return { ...entry, index };
+    });
+    const count = entries.reduce((max, entry) => Math.max(max, entry.index + 1), 0);
+    const named = entries
+      .filter((entry) => entry.name)
+      .sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
+    return { base, entries, count, named };
+  }
+
+  _exportBlobSize() {
+    if (!this.exports.length) return 0;
+    const { named, count } = this._exportPlan();
+    let size = 40;
+    size += (this.dllName ?? "sample.dll").length + 1;
+    for (const entry of named) size += entry.name.length + 1;
+    for (const entry of this.exports) if (entry.forwarder) size += entry.forwarder.length + 1;
+    size += count * 4;
+    size += named.length * 4;
+    size += named.length * 2;
+    return (size + 7) & ~7;
+  }
+
+  _writeExportBlob(blobRva, sectionRva) {
+    const { base, entries, count, named } = this._exportPlan();
+    const total = this._exportBlobSize();
+    const buf = new Uint8Array(total);
+    const w16 = (o, v) => { buf[o] = v & 0xff; buf[o + 1] = (v >> 8) & 0xff; };
+    const w32 = (o, v) => {
+      buf[o] = v & 0xff; buf[o + 1] = (v >> 8) & 0xff;
+      buf[o + 2] = (v >> 16) & 0xff; buf[o + 3] = (v >> 24) & 0xff;
+    };
+    const put = (text) => {
+      const at = cursor;
+      for (const ch of text) buf[cursor++] = ch.charCodeAt(0);
+      buf[cursor++] = 0;
+      return blobRva + at;
+    };
+
+    let cursor = 40;
+    const moduleNameRva = put(this.dllName ?? "sample.dll");
+
+    const nameRvas = new Map();
+    for (const entry of named) nameRvas.set(entry, put(entry.name));
+
+    const forwarderRvas = new Map();
+    for (const entry of entries) {
+      if (entry.forwarder) forwarderRvas.set(entry, put(entry.forwarder));
+    }
+
+    const functionsAt = cursor;
+    cursor += count * 4;
+    const namesAt = cursor;
+    cursor += named.length * 4;
+    const ordinalsAt = cursor;
+
+    for (const entry of entries) {
+      let rva;
+      if (entry.forwarder) {
+        rva = forwarderRvas.get(entry);
+      } else {
+        const section = sectionRva(entry.section);
+        if (section === undefined) throw new Error(`export ${entry.name ?? entry.ordinal} names an unknown section ${entry.section}`);
+        rva = section + entry.offset;
+      }
+      w32(functionsAt + entry.index * 4, rva);
+    }
+    named.forEach((entry, i) => {
+      w32(namesAt + i * 4, nameRvas.get(entry));
+      w16(ordinalsAt + i * 2, entry.index);
+    });
+
+    w32(12, moduleNameRva);
+    w32(16, base);
+    w32(20, count);
+    w32(24, named.length);
+    w32(28, blobRva + functionsAt);
+    w32(32, blobRva + namesAt);
+    w32(36, blobRva + ordinalsAt);
+
+    return { bytes: buf, size: total };
+  }
+
   build(entryRva) {
     const hasImports = this.imports.length > 0;
-    const numSections = this.sections.length + (hasImports ? 1 : 0);
+    const hasExports = this.exports.length > 0;
+    const hasRdata = hasImports || hasExports;
+    const numSections = this.sections.length + (hasRdata ? 1 : 0);
 
     const peOff = 0x80;
     const coffOff = peOff + 4;
@@ -130,13 +244,22 @@ export class PeBuilder {
       rva += Math.ceil(Math.max(s.data.length, 1) / PAGE) * PAGE;
     }
     const rdataRva = rva;
+    const exportSize = this._exportBlobSize();
     const impBlobSize = this._impBlobSize();
-    if (hasImports) {
-      rva += Math.ceil(impBlobSize / PAGE) * PAGE;
+    if (hasRdata) {
+      rva += Math.ceil((exportSize + impBlobSize) / PAGE) * PAGE;
     }
     const imageSize = rva;
 
-    const impBlob = hasImports ? this._writeImpBlob(rdataRva) : null;
+    const sectionRva = (name) => layout.find((l) => l.name === name)?.rva;
+    const exportBlob = hasExports ? this._writeExportBlob(rdataRva, sectionRva) : null;
+    const impBlob = hasImports ? this._writeImpBlob(rdataRva + exportSize) : null;
+    let rdataBytes = null;
+    if (hasRdata) {
+      rdataBytes = new Uint8Array(exportSize + (impBlob ? impBlob.bytes.length : 0));
+      if (exportBlob) rdataBytes.set(exportBlob.bytes, 0);
+      if (impBlob) rdataBytes.set(impBlob.bytes, exportSize);
+    }
 
     // file offsets & sizes
     let fileOff = headersSize;
@@ -146,9 +269,9 @@ export class PeBuilder {
       fileOff += l.rsize;
     }
     let rdataRawPtr = 0, rdataRsize = 0;
-    if (impBlob) {
+    if (rdataBytes) {
       rdataRawPtr = fileOff;
-      rdataRsize = Math.max(Math.ceil(impBlob.bytes.length / FILE_ALIGN) * FILE_ALIGN, FILE_ALIGN);
+      rdataRsize = Math.max(Math.ceil(rdataBytes.length / FILE_ALIGN) * FILE_ALIGN, FILE_ALIGN);
       fileOff += rdataRsize;
     }
     const fileSize = fileOff;
@@ -171,7 +294,7 @@ export class PeBuilder {
     w16(coffOff, 0x8664);
     w16(coffOff + 2, numSections);
     w16(coffOff + 16, optSize);
-    w16(coffOff + 18, 0x2020);
+    w16(coffOff + 18, 0x0022 | (this.dllName ? 0x2000 : 0));
     w16(optOff, 0x20b);
     w32(optOff + 16, entryRva);
     w64(optOff + 24, this.imageBase);
@@ -185,9 +308,13 @@ export class PeBuilder {
     w32(optOff + 108, 16);
 
     const dirBase = optOff + 112; // data dirs begin right after fixed part
+    if (exportBlob) {
+      w32(dirBase + 0, rdataRva);
+      w32(dirBase + 4, exportBlob.size);
+    }
     if (impBlob) {
-      w32(dirBase + 8, rdataRva);          // dir[1].VirtualAddress
-      w32(dirBase + 12, impBlob.idtSize);  // dir[1].Size
+      w32(dirBase + 8, rdataRva + exportSize); // dir[1].VirtualAddress
+      w32(dirBase + 12, impBlob.idtSize);      // dir[1].Size
     }
     if (this.exceptionDir) {
       w32(dirBase + 24, this.exceptionDir.rva); // dir[3].VirtualAddress (.pdata)
@@ -208,12 +335,12 @@ export class PeBuilder {
       writeSection(idx, l.name, l.data.length, l.rva, l.rsize, l.rawPtr, l.chars);
       out.set(l.data, l.rawPtr);
     });
-    if (impBlob) {
+    if (rdataBytes) {
       writeSection(
-        layout.length, ".rdata", impBlob.bytes.length, rdataRva,
+        layout.length, ".rdata", rdataBytes.length, rdataRva,
         rdataRsize, rdataRawPtr, 0xc0000040
       );
-      out.set(impBlob.bytes, rdataRawPtr);
+      out.set(rdataBytes, rdataRawPtr);
     }
 
     return { image: out, imageSize, rdataRva };
