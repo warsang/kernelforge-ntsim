@@ -14,3 +14,6 @@ npm test
 
 Provenance: VergiliusProject CC0, Unicorn GPL-2.0, v86 BSD. See LEGAL.md.
 Rebuild: `npm run vendor:ghidra` etc per package README.
+
+By the author of [Merovea Cyber](https://cyber.merovea.tech) — automated
+penetration testing with proof.
